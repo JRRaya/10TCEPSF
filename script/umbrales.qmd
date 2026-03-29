@@ -1,0 +1,590 @@
+---
+title: "Clasificación por umbrales"
+author: "Raya Castillo, José Raúl"
+date: last-modified
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-title: "Índice"
+    number-sections: true
+    embed-resources: true
+    self-contained-math: true
+    code-fold: true
+    code-copy: true
+    code-overflow: wrap
+    theme: cosmo
+knitr:
+  opts_knit:
+    root.dir: ".."
+bibliography: references.bib
+---
+
+Link del script de GEE: https://code.earthengine.google.com/7433ed623827a043f865a377dde57cb3.
+
+# Área de estudio
+
+Nuestro área de estudio (*Area of Interest*) corresponderá al incendio de mayor extensión habido en Andalucía en el año 2025. Para saber cuál fue el incendio con mayor extensión de este periodo, para esta región, consultaremos la base de datos de la [*European Forest Fire Information System*](https://forest-fire.emergency.copernicus.eu/), concretamente su capa vectorial de [*Burnt Areas*](https://forest-fire.emergency.copernicus.eu/applications/data-and-services).
+
+Para el fitrado y selección del polígono emplearemos las librerías `sf` [@pebesma2026], para las operaciones espaciales, y `dplyr` [@wickham2026], para el manejo y procesado de tablas de datos, del software `R` [@r:alan2024].
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+#| error: false
+#| echo: false
+
+# 1. Limpieza del entorno
+rm(list = ls(all.names = TRUE))
+pacman::p_unload(pacman::p_loaded(), character.only = TRUE)
+invisible(gc(full = TRUE))
+
+# 2. Carga de librerías
+pacman::p_load(dplyr, sf, terra, rstac, knitr, kableExtra, mapview, raster)
+```
+
+```{r}
+#| label: aoi
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+# 1.1. Capa de Andalucía
+andalucia <- sf::st_read(
+  dsn = here::here("data/andalucia/2_Infraestructura_Geografica.gpkg"), 
+  layer = "T02_10_ContornoCartografico",
+  quiet = TRUE
+) %>% 
+  sf::st_transform(4326)
+
+# 1.2. Capa de incendios filtrada para el año 2025 
+incendios <- sf::st_read(here::here("data/incendios/modis.ba.poly.shp"), quiet = TRUE) %>% 
+  dplyr::mutate(
+    inicio = base::as.Date(FIREDATE),
+    fin = base::as.Date(LASTUPDATE),
+    area = base::as.numeric(AREA_HA)
+  ) %>% 
+  dplyr::select(inicio, fin, area, -c(FIREDATE, LASTUPDATE, AREA_HA)) %>% 
+  dplyr::filter(inicio >= "2025-01-01" & fin <= "2025-12-31") %>%
+  sf::st_transform(4326)
+
+# 2. Recorte a la extensión de Andalucía y selección del incendio de mayor superficie
+incendio <- incendios %>% 
+  sf::st_make_valid() %>% 
+  sf::st_intersection(andalucia) %>% 
+  dplyr::select(inicio, fin, area) %>% 
+  dplyr::slice_max(order_by = area, n = 1, na_rm = TRUE)
+
+# 3. Comprobación visual
+mapview::mapview(
+  incendio, 
+  layer.name = "dNBR",
+  na.color = "transparent"
+)
+
+# 4. Guardado
+sf::st_write(
+  incendio, 
+  here::here("data/incendios/incendio.shp"), 
+  quiet = TRUE, 
+  delete_dsn = TRUE
+)
+
+# 5. Limpieza
+rm(andalucia, incendios)
+invisible(gc(full = TRUE))
+```
+
+El incendio con mayor extensión en Andalucía para el año 2025 tuvo una superficie quemada de $`r incendio$area\` \text{ km}\^2\$.
+
+# Cálculo del dNBR
+
+En este caso, para poder seleccionar las teselas más cercanas posibles a las fechas de inicio y fin del incendio, nos serviremos de la librería `rstac` [@simoes2024], que permite el acceso, búsqueda y descarga de datos de observación remota de la Tierra mediante el [*Spatio Temporal Asset Catalog*](https://stacspec.org/en/) (*STAC*).
+
+```{r}
+#| label: escenas
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+incendio <- sf::st_read(here::here("data/incendios/incendio.shp"), quiet = TRUE) 
+
+# 2. Extracción de las escenas pre y postincendio
+# 2.1. Búsqueda y selección de escena preincendio
+escena_pre <- rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1") %>% # Conexión con catálofo STAC de MPC
+  rstac::stac_search(
+    collections = "sentinel-2-l2a",
+    intersects = incendio,
+    datetime = "2025-05-10/2025-06-10"
+  ) %>%
+  rstac::post_request() %>% # Enviar petición al servidor
+  rstac::items_fetch() %>% # Descarga de los datos
+  {.$features} %>% # Extraer la lista 'FeatureCollection'
+  base::lapply(function(x) base::data.frame(
+    id = x$id, # Identificador de la escena
+    fecha = base::as.Date(base::substr(x$properties$datetime, 1, 10)), # Fecha
+    nubosidad = x$properties$`eo:cloud_cover`, # Porcentaje de nubosidad
+    feature = base::I(base::list(x)) # Guardar objeto completo
+  )) %>%
+  dplyr::bind_rows() %>% # Convertir todas las escenas en un solo 'df' (tantas filas como features)
+  dplyr::filter(nubosidad <= 10) %>%
+  dplyr::arrange(nubosidad, dplyr::desc(fecha)) %>% # Ordenar por menos nubosidad y más reciente
+  dplyr::slice(1) %>% # Nos quedamos con la mejor
+  dplyr::pull(feature) %>% # Extremos columna 'feature'
+  .[[1]] %>% # Extraemos su único elemento
+  rstac::items_sign(rstac::sign_planetary_computer()) # Obtenemos el objeto de clase 'doc_item'
+
+# 2.2. Búsqueda y selección de escena postincendio
+escena_post <- rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1") %>% # Conexión con catálofo STAC de MPC
+  rstac::stac_search(
+    collections = "sentinel-2-l2a",
+    intersects = incendio,
+    datetime = "2025-06-11/2025-07-11"
+  ) %>%
+  rstac::post_request() %>% 
+  rstac::items_fetch() %>% 
+  {.$features} %>% 
+  base::lapply(function(x) base::data.frame(
+    id = x$id, 
+    fecha = base::as.Date(base::substr(x$properties$datetime, 1, 10)), 
+    nubosidad = x$properties$`eo:cloud_cover`, 
+    feature = base::I(base::list(x))
+  )) %>%
+  dplyr::bind_rows() %>% 
+  dplyr::filter(nubosidad <= 10) %>%
+  dplyr::arrange(nubosidad, dplyr::desc(fecha)) %>% 
+  dplyr::slice(1) %>% 
+  dplyr::pull(feature) %>% 
+  .[[1]] %>% 
+  rstac::items_sign(rstac::sign_planetary_computer())
+
+# 2.3. Carga y guardado de las bandas de interés (B08 -NIR- y B12 -SWIR22-)
+bandas <- base::list(
+  b08_pre = terra::rast(escena_pre$assets$B08$href),
+  b12_pre = terra::rast(escena_pre$assets$B12$href),
+  b08_post = terra::rast(escena_post$assets$B08$href),
+  b12_post = terra::rast(escena_post$assets$B12$href)
+)
+
+# 3. Procesamiento de las escenas de interés
+# 3.1. Máscara de recorte
+incendio <- incendio %>% 
+  sf::st_transform("EPSG:32630")
+
+incendio_terra <- incendio %>% 
+  terra::vect() 
+
+# 3.2. Template para el resto de capas
+template <- bandas$b08_pre %>% 
+  terra::crop(incendio_terra) %>% 
+  terra::project("EPSG:32630", res = 10, method = "lanczos") %>% 
+  terra::mask(incendio)
+
+# 3.3. Procesamiento de las bandas
+bandas_procesadas <- base::lapply(
+  bandas,
+  function(x) {
+    x <- x %>%
+      terra::crop(incendio_terra) %>% 
+      terra::project(template, method = "lanczos") %>% 
+      terra::mask(incendio)
+
+    x <- (x -1000) / 10000 # Devolver la escena corregida: (DN - OFFSET) / SCALE
+
+    return(terra::clamp(x, lower = 0, upper = 1)) 
+  }
+)
+
+# 4. Cálculo del 'dNBR'
+# 4.1. Definir función genérica de cálculo de índeces de vegetación
+vi <- function(i, j) {
+  vi <- (i - j)/(i + j)
+}
+
+# 4.2. Cálculo del 'NBR' [NBR = (NIR - SWIR2)/(NIR + SWIR2)]
+nbr_pre <- vi(bandas_procesadas$b08_pre, bandas_procesadas$b12_pre)
+nbr_post <- vi(bandas_procesadas$b08_post, bandas_procesadas$b12_post)
+
+# 4.3. Calcular 'dNBR'
+dnbr <- (nbr_pre - nbr_post) %>% 
+  terra::project("EPSG:4326")
+
+# 4.4. Renombrar capa
+base::names(dnbr) <- "dNBR"
+
+# 4.5. Comprobación visual
+mapview::mapview(dnbr)
+
+# 5. Guardado
+terra::writeRaster(nbr_pre, "data/incendios/nbr_pre.tif", overwrite = TRUE)
+terra::writeRaster(nbr_post, "data/incendios/nbr_post.tif", overwrite = TRUE)
+terra::writeRaster(dnbr, "data/incendios/dnbr.tif", overwrite = TRUE)
+
+# 6. Limpoieza
+base::rm(incendio, escena_post, escena_pre, bandas, bandas_procesadas, incendio_terra, template, vi, nbr_post, nbr_pre, dnbr)
+base::invisible(base::gc(full = TRUE))
+```
+
+# Procesamiento en GEE
+
+Para realizar los distintos tipos de clasificaciones, tanto manual como automática, nos servimos de la plataforma [*Google Earth Engine*](https://earthengine.google.com/). Para comenzar nuestra clasificación, el primer paso fue cargar la capa vectorial que contiene el *polígono del incedio* y la capa ráster de *dNBR*.
+
+## Carga de datos
+
+Para comenzar nuestra clasificación, el primer paso fue cargar la capa vectorial que contiene el *polígono del incedio* y la capa ráster de *dNBR*. Así mismo, en este mismo paso, calculamos el perímetro del incendio a partir del polígono cargado. Para ello nos servimos de la función `.perimeter()`, que permite extraer este valor, así como de la función `.divide(1000)` para convertir el resultado de *m* a *km*.
+
+```{{javascript}}
+// 1. Carga de datos
+// 1.1. Area of Interest
+// 1.1.1. Cargar el polígono del incedio
+var aoi = ee.FeatureCollection('projects/ee-my-jraul/assets/incendio')
+  .geometry();
+  
+// 1.1.2. Calcular su perímetro
+var perimetro = aoi.perimeter({maxError: 1}) // Simplificar cálculos
+  .divide(1000); // Convertir a 'km'
+
+print('Perímetro del incendio (km):', perimetro);
+
+// 1.2. dNBR
+var dnbr = ee.Image('projects/ee-my-jraul/assets/dnbr')
+  .rename(['dNBR']);
+```
+
+## Análisis preliminar
+
+El siguiente paso fue realizar una comprobación visual de las capas cargadas. Este análisis consiste en cargar las capas en el visor, extraer el histograma de los valores de los píxeles del ráster de dNBR, y una lista de los estadíticos descripitivos de dicho histograma.
+
+```{{javascript}}
+// 2. Comprobación visual
+// 2.1. Representar en el visor
+// 2.1.1. Creamos la paleta de colores para el intervalo {-1, 1}
+var paleta_dnbr = {
+  min: -1.0,
+  max: 1.0,
+  palette: ['FFFFFF', 'CE7E45', 'DF923D', 'F1B555', 'FCD163', '99B718', '74A901', '66A000', '529400', '3E8601', '207401', '056201', '004C00', '023B01', '012E01', '011D01', '011301']
+};
+
+// 2.1.2. Mostrar en el mapa
+Map.addLayer(aoi, paleta_dnbr, 'Superficie afectada');
+Map.addLayer(dnbr, paleta_dnbr, 'dNBR');
+Map.centerObject(dnbr, 14);
+
+// 2.2. Histograma del 'dNBR'
+// 2.2.1. Generamos el histograma
+var dnbr_hist = ui.Chart.image.histogram({image: dnbr, region: aoi, scale: 10})
+  .setSeriesNames(['dNBR'])
+  .setOptions({
+    title: 'Histograma de la zona del incendio',
+    hAxis: {
+      title: 'dNBR',
+      titleTextStyle: {italic: false, bold: true},
+    },
+    vAxis: 
+        {title: 'Frecuancia absoluta', titleTextStyle: {italic: false, bold: true}},
+        colors: ['cf513e', '1d6b99', 'f0af07']
+  });
+  
+
+// 2.2.2. Estadísticos descriptivos del histograma
+var dnbr_est = dnbr.reduceRegion({
+  reducer: ee.Reducer.histogram().combine({
+    reducer2: ee.Reducer.mean(), // Extraer media de valores
+    sharedInputs: true
+  }).combine({
+    reducer2: ee.Reducer.variance(), // Extraer varianza
+    sharedInputs: true
+  }).combine({
+    reducer2: ee.Reducer.minMax(), // Extraer valor mínimo y máximo
+    sharedInputs: true
+  }),
+  geometry: aoi,
+  scale: 10,
+  maxPixels: 1e9
+});
+
+// 2.2.3. Extraer umbrales OTSU
+var dnbr_dic = ee.Dictionary(dnbr_est.get('dNBR_histogram'));
+var hist = ee.Array(dnbr_dic.get('histogram'));
+var means = ee.Array(dnbr_dic.get('mean'));
+var variance = ee.Array(dnbr_dic.get('variance'));
+
+// 2.2.4. Mostramos los resultados
+print("Histograma", dnbr_hist);
+print("Estadísticos del histograma", dnbr_est);
+```
+
+El histograma obtenido para el ráster de dNBR fue:
+
+![Histograma de valores del ráster de dNBR.](images/histograma_dnbr.png)
+
+Como puede apreciarse en la imagen, la distribución de valores puede describirse mediante dos distribuciones normales relativamente obvias.
+
+Los estadísticos que describen la distribución de valores de dicho histograma son:
+
+```{r}
+#| label: estadisticos-dnbr
+#| echo: false
+#| message: false
+#| warning: false
+
+# 1. Carga de datos
+est <- data.table::fread(here::here("data/umbrales/estadisticos_dnbr.csv")) %>% 
+  base::as.data.frame() %>%
+  dplyr::select(dNBR_max, dNBR_mean, dNBR_min, dNBR_variance) %>% 
+  dplyr::mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+# 2. Generar la tabla con formato profesional
+est %>%
+  kbl(
+    caption = "Estadísticos dNBR",
+    booktabs = TRUE, 
+    col.names = c("Máximo", "Media", "Mínimo", "Varianza"),
+    align = "cccc"
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    latex_options = c("striped", "hold_position"),
+    full_width = FALSE
+  ) 
+```
+
+## Función OTSU
+
+Para realizar la clasificación, primero tuvimos que crear una función que realizase automáticamente la clasificación de la imagen en función del resultado obtenido por el algoritmo Otsu.
+
+```{{javascript}}
+// 3. Crear función del algoritmo de Otsu
+var otsu = function(histogram) {
+  var counts = ee.Array(ee.Dictionary(histogram).get('histogram'));
+  var means = ee.Array(ee.Dictionary(histogram).get('bucketMeans'));
+  var size = means.length().get([0]);
+  var total = counts.reduce(ee.Reducer.sum(), [0]).get([0]);
+  var sum = means.multiply(counts).reduce(ee.Reducer.sum(), [0]).get([0]);
+  var mean = sum.divide(total);
+  
+  var indices = ee.List.sequence(1, size);
+  
+  // Calcular entre la suma de cuadrados, dónde cada media parte los datos.
+  var bss = indices.map(function(i) {
+    var aCounts = counts.slice(0, 0, i);
+    var aCount = aCounts.reduce(ee.Reducer.sum(), [0]).get([0]);
+    var aMeans = means.slice(0, 0, i);
+    var aMean = aMeans.multiply(aCounts)
+        .reduce(ee.Reducer.sum(), [0]).get([0])
+        .divide(aCount);
+    var bCount = total.subtract(aCount);
+    var bMean = sum.subtract(aCount.multiply(aMean)).divide(bCount);
+    return aCount.multiply(aMean.subtract(mean).pow(2)).add(
+           bCount.multiply(bMean.subtract(mean).pow(2)));
+  });
+  
+  print(ui.Chart.array.values(ee.Array(bss), 0, means));
+  
+    return means.sort(bss).get([-1]);
+};
+```
+
+Este algoritmo trata de determinar cuál de los valores de los que puede tomar la variable, es el que máximiza las diferencias entre las dos clases resultantes [@otsu1979]. La idea que subyace es la de tratar de maximizar la varianza entre *inter-clase* y minimizar la varianza *intra-clase*.
+
+El gráfico que genera esta función representa cual es la puntuación que ha obtenido cada valor de la variable a calsificar (eje x, dNBR) en la puntuación de cada modelo (eje Y).
+
+## Clasificación
+
+```{{javascript}}
+// 4. Clasificación por umbrales
+// 4.1. Clasificación manual por umbrales del USGS
+// 4.1.1. Crear el diccionario de clases
+var dict_usgs = [
+  "Enhanced regrowth, high",
+  "Enhanced regrowth, low",
+  "Unburned",
+  "Low severity",
+  "Moderate-low severity",
+  "Moderate-high severity",
+  "High severity"
+];
+
+// 4.1.2. Agregamos la imagen al visor
+var palt_usgs = [
+  '006400', 
+  'a5ff73', 
+  'ffffb2', 
+  'ffff00',
+  'ffaa00',
+  'e60000', 
+  '730000'
+];
+
+// 4.1.3. Cálculo de la máscara
+var mask_usgs = dnbr
+  .where(dnbr.lt(-0.25), 1) // Enhanced regrowth, high
+  .where(dnbr.gte(-0.25).and(dnbr.lt(-0.1)), 2) // Enhanced regrowth, low
+  .where(dnbr.gte(-0.1).and(dnbr.lt(0.1)), 3) // Unburned
+  .where(dnbr.gte(0.1).and(dnbr.lt(0.27)), 4) // Low Severity
+  .where(dnbr.gte(0.27).and(dnbr.lt(0.44)), 5) // Moderate-low Severity
+  .where(dnbr.gte(0.44).and(dnbr.lt(0.66)), 6) // Moderate-high Severity
+  .where(dnbr.gte(0.66), 7); // High Severity
+  
+// 4.1.4. Filtrado de ruido
+mask_usgs.reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(100));
+
+// 4.1.5. Asignar las propiedades a la máscara
+var mask_usgs_clas = mask_usgs.set({
+  'burn_severity_class_names': dict_usgs,
+  'burn_severity_class_palette': palt_usgs
+});
+
+// 4.1.6. Configurar parámetros de visualización
+var vis_usgs = {
+  min: 1,
+  max: 7,
+  palette: palt_usgs
+};
+
+// 4.2. Clasificación por OTSU
+// 4.2.1. Crear el diccionario de clases
+var dict_otsu = [
+  "Unburnt",
+  "Burnt"
+];
+
+// 4.2.2. Agregamos la imagen al visor
+var palt_otsu = [
+  '006400', 
+  '730000'
+];
+// 4.2.3. Obtener el umbral que divide ambas clases
+var umbral_otsu = otsu(dnbr_est.get('dNBR_histogram'));
+print('Umbral OTSU:', umbral_otsu);
+
+// 4.2.4. Realizar clasificación con el valor obtenido
+var mask_otsu = dnbr
+  .where(dnbr.lt(umbral_otsu), 1)
+  .where(dnbr.gte(umbral_otsu), 2);
+  
+// 4.2.5. Filtrado de ruido
+mask_otsu.reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(100));
+  
+// 4.2.6. Asignar las propiedades a la máscara
+var mask_otsu_clas = mask_otsu.set({
+  'burn_severity_class_names': dict_otsu,
+  'burn_severity_class_palette': palt_otsu
+});
+
+// 4.2.7. Configurar parámetros de visualización
+var vis_otsu = {
+  min: 1,
+  max: 2,
+  palette: palt_otsu
+};
+```
+
+### Manual
+
+Para no partir de cero en la clasificación manual, tomamos los valores de umbralización de dNBR establecidos por @keeley2009 para definir las clases de la severidad del incendio. Por tanto, las clases que emplearemos serán:
+
+|          Clase          |     Inter      |
+|:-----------------------:|:--------------:|
+| Enhanced regrowth, high | (-Inf, -0.25)  |
+| Enhanced regrowth, low  | \[-0.25, -0.1) |
+|        Unburned         |  \[-0.1, 0.1)  |
+|      Low Severity       |  \[0.1, 0.27)  |
+|  Moderate-low Severity  | \[0.27, 0.44)  |
+| Moderate-high Severity  | \[0.44, 0.66)  |
+|      High Severity      | \[0.66, +Inf)  |
+
+: Valores de umbralización del USGS.
+
+El ráster clasificado obtenido fue:
+
+```{r}
+#| label: clas-usgs
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+clas_usgs <- terra::rast(
+  here::here("data/umbrales/clas_usgs.tif")
+)
+
+# 2. Definimos los niveles 
+levels(clas_usgs) <- data.frame(
+  ID = 1:7, 
+  Clase = c("Enhanced regrowth, high", "Enhanced regrowth, low", "Unburned", "Low Severity", "Moderate-low Severity", "Moderate-high Severity", "High Severity")
+)
+
+# 3. Representación visual
+clas_usgs <- raster::raster(clas_usgs)
+
+mapview::mapview(
+  clas_usgs, 
+  zcol = "Clase",
+  layer.name = "Severidad USGS",
+  na.color = "transparent",
+  col.regions = c("#006400", "#7cfc00", "#ffff00", "#ffa500", "#ff4500", "#8b0000", "#4b0082")
+)
+
+# 4. Limpieza
+rm(clas_usgs)
+invisible(gc(full = TRUE))
+terra::tmpFiles(remove = TRUE)
+```
+
+### Automática
+
+Para la clasificación automática no fue necesario establecer ninguna umbralización, pues el algoritmo Otsu la aplica directamente. En nuestro caso, el valor del umbral que dividia las dos clases fue: $umbral=0.574$. Este es el valor que tomará el algoritmo para determinar si un píxel pertenece a una clase u otra, en este caso, a "quemado" o "no quemado".
+
+![Puntuación de cada variable en la maximización de la varianza entre clases.](images/umbralizacion_otsu.png)
+
+Como puede apreciarse, este algoritmo divide los valores de los píxeles en dos clases que no coinciden ni de lejos con las del USGS. De hecho, la clase catalogada como "no quemado" contiene valores que superan por mucho los que la USGS consideraría como un área "quemada", demostrando que, al menos para este caso en concreto, este algoritmo de clasificación resulta inadecuado e insuficiente.
+
+El ráster de clasificación obtenido es:
+
+```{r}
+#| label: clas-otsu
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+clas_otsu <- terra::rast(
+  here::here("data/umbrales/clas_otsu.tif")
+)
+
+# 2. Definimos los niveles 
+levels(clas_otsu) <- data.frame(
+  ID = 1:2, 
+  Clase = c("Unburned", "Burned")
+)
+
+# 3. Representación visual
+clas_otsu <- raster::raster(clas_otsu)
+
+mapview::mapview(
+  clas_otsu, 
+  zcl = "Clase",
+  layer.name = "Clasificación Otsu",
+  na.color = "transparent",
+  col.regions = c("#006400", "#8b0000")
+)
+
+# 4. Limpieza
+rm(clas_otsu)
+invisible(gc(full = TRUE))
+terra::tmpFiles(remove = TRUE)
+```
+
+## Histogramas
+
+Por último, representaremos la frecuencia (medida en píxeles) que posee cada clase para cada uno de los métodos de clasificación empleados. Los histogramas obtenidos son:
+
+![Histograma de la clasificación manual (umbrales de la USGS).](images/histograma_usgs.png)
+
+![Histograma de la clasificación automática (empleando el algorítmo Otsu).](images/histograma_otsu.png)
+
+Como puede apreciarse en el histograma correspondiente al algortimo de clasificación automática (Otsu), en base a los datos empleados, existe una inconsistencia entre la superficie consideradada como "quemada" por la EFFIS y la superficie que nuestro algoritmo a detectado como "quemado".

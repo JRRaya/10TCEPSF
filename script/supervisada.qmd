@@ -1,0 +1,635 @@
+---
+title: "Clasificación supervisada"
+author: "Raya Castillo, José Raúl"
+date: last-modified
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-title: "Índice"
+    number-sections: true
+    embed-resources: true
+    self-contained-math: true
+    code-fold: true
+    code-copy: true
+    code-overflow: wrap
+    theme: cosmo
+knitr:
+  opts_knit:
+    root.dir: ".."
+---
+
+Link del script de GEE: https://code.earthengine.google.com/f3230e7ccbeb1b6ded43533847207d5b.
+
+# Área de estudio
+
+Nuestro área será el municipio de Córdoba. Para obtener el polígono correspondiente a este municipio, emplearemos la capa vetorial de límites administrativos de los municipios de la base de datos cartográficos [*DERA*](https://www.juntadeandalucia.es/institutodeestadisticaycartografia/dega/datos-espaciales-de-referencia-de-andalucia-dera) (*Datos Espaciales de Referencia de Andalucía*).
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+#| error: false
+#| echo: false
+
+# 1. Limpieza del entorno
+rm(list = ls(all.names = TRUE))
+pacman::p_unload(pacman::p_loaded(), character.only = TRUE)
+invisible(gc(full = TRUE))
+
+# 2. Carga de librerías
+pacman::p_load(dplyr, sf, terra, rstac, knitr, kableExtra, mapview, raster)
+```
+
+```{r}
+#| label: aoi
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+# 1.1. Capa de Andalucía
+aoi <- sf::st_read(
+  dsn = here::here("data/cordoba/094-dera-13-limites-administrativos-gpkg.gpkg"), 
+  layer = "T13_01_TerminoMunicipal",
+  quiet = TRUE
+) %>% 
+  dplyr::filter(nombre == "Córdoba") %>% 
+  sf::st_transform(4326)
+
+# 2. Comprobación visual
+mapview::mapview(
+  aoi, 
+  layer.name = "Area of Interest"
+)
+
+# 3. Guardado
+sf::st_write(
+  aoi,
+  here::here("data/cordoba/cordoba.shp"), 
+  quiet = TRUE, 
+  delete_dsn = TRUE
+)
+
+# 4. Limpieza
+rm(aoi)
+invisible(gc(full = TRUE))
+terra::tmpFiles(remove = TRUE)
+```
+
+```{{javascript}}
+// 1. Carga de datos
+// 1.1. Area of Interest
+var aoi = ee.FeatureCollection('projects/ee-my-jraul/assets/cordoba')
+  .geometry();
+
+Map.addLayer(aoi, {}, "AOI", false);
+Map.centerObject(aoi, 9);
+
+// 1.2. Capa de usos de suelo 
+var landcover = ee.Image('COPERNICUS/CORINE/V20/100m/2018')
+  .select('landcover');
+Map.addLayer(landcover, {}, 'Land Cover Corine', false);
+```
+
+# Máscara de Sentienl-2
+
+En esta parte generamos la función de enmascaramiento de nubes para las bandas de Sentinel-2. Esta máscara se construyo apoyándose en [este repositorio](https://github.com/elizabeth-fw/GEE_Cloud_Masking.git).
+
+```{{javascript}}
+// 2. Función de máscara de Sentinel-2
+function mascara_s2(collection, fechaInicio, fechaFin, aoi) {
+  var csPlus = ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
+    .filterBounds(aoi)
+    .filterDate(fechaInicio, fechaFin);
+
+  var joined = ee.Join.saveFirst('cloud_score').apply({
+    primary: collection,
+    secondary: csPlus,
+    condition: ee.Filter.equals({
+      leftField: 'system:index',
+      rightField: 'system:index'
+    })
+  });
+
+  return ee.ImageCollection(joined).map(function(image) {
+    var cloud_score = ee.Image(image.get('cloud_score')).select('cs');
+    return image.updateMask(cloud_score.gte(0.5));
+  });
+}
+```
+
+# Selección de escenas
+
+El siguiente paso es construir las colecciones de imágenes de Sentinel-2 y Sentinel-1 para verano e invierno.
+
+```{{javascript}}
+// 3. Selección de escenas
+// 3.1. Sentinel-2
+var col_s2_verano = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+  .filterBounds(aoi)
+  .filterDate('2024-05-01', '2024-09-30')
+  .filterMetadata('CLOUDY_PIXEL_PERCENTAGE', 'less_than', 40)
+  .select('B.*');
+
+var col_s2_invierno = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+  .filterBounds(aoi)
+  .filterDate('2024-11-01', '2025-03-31')
+  .filterMetadata('CLOUDY_PIXEL_PERCENTAGE', 'less_than', 40)
+  .select('B.*');
+
+// 3.2. Aplicar máscara Sentinel-2
+var s2_verano = mascara_s2(col_s2_verano, '2024-05-01', '2024-09-30', aoi)
+  .median()
+  .clip(aoi)
+  .divide(10000);
+
+var s2_invierno = mascara_s2(col_s2_invierno, '2024-11-01', '2025-03-31', aoi)
+  .median()
+  .clip(aoi)
+  .divide(10000);
+
+// 3.3. Sentinel-1
+var s1_verano = ee.ImageCollection("COPERNICUS/S1_GRD")
+  .filterBounds(aoi)
+  .filterDate('2024-05-01', '2024-09-30')
+  .filter(ee.Filter.eq('instrumentMode', 'IW'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+  .filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+  .median()
+  .clip(aoi);
+
+var s1_invierno = ee.ImageCollection("COPERNICUS/S1_GRD")
+  .filterBounds(aoi)
+  .filterDate('2024-11-01', '2025-03-31')
+  .filter(ee.Filter.eq('instrumentMode', 'IW'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+  .filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+  .median()
+  .clip(aoi);
+```
+
+# Dataset final
+
+Tras haber generado las colecciones de Sentinel deseadas para los dos periodos empleados, creamos la colección final que contiene todas las creadas anteriormente.
+
+Además, en este apartado también calculamos los índices de vegetación, que emplearemos como variables en los modelos, a partir de las imágenes de Sentinel-2. Para ello, fue necesario crear una función que permitiera calcular automaticamente, para cada imagen de las colecciones de Sentinel-2, una serie de índices de nuestro interés.
+
+```{{javascript}}
+// 4.Mosaico final
+// 4.1. Crear función 
+function vi(img) {
+  var NDVI  = img.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  var SAVI  = img.expression('((NIR-RED)/(NIR+RED+0.5))*1.5', {'NIR': img.select('B8'), 'RED': img.select('B4')}).rename('SAVI');
+  var OSAVI = img.expression('(NIR-RED)/(NIR+RED+0.16)', {'NIR': img.select('B8'), 'RED': img.select('B4')}).rename('OSAVI');
+  var EVI   = img.expression('2.5*((NIR-RED)/(NIR+6*RED-7.5*BLUE+1))', {'NIR': img.select('B8'), 'RED': img.select('B4'), 'BLUE': img.select('B2')}).rename('EVI');
+  var CVI   = img.expression('(NIR/GREEN)*(RED/GREEN)', {'NIR': img.select('B8'), 'RED': img.select('B4'), 'GREEN': img.select('B3')}).rename('CVI');
+  var TGI   = img.expression('GREEN-0.39*RED-0.61*BLUE', {'GREEN': img.select('B3'), 'RED': img.select('B4'), 'BLUE': img.select('B2')}).rename('TGI');
+  var NDWI  = img.normalizedDifference(['B3', 'B8']).rename('NDWI');
+  var NDII  = img.normalizedDifference(['B8', 'B11']).rename('NDII');
+  var WDI   = img.expression('(NIR-SWIR1)/(NIR+SWIR1)', {'NIR': img.select('B8'), 'SWIR1': img.select('B11')}).rename('WDI');
+  var CWSI  = img.expression('1-((RE1/NIR)/((RE1/NIR)+(RED/NIR)))', {'NIR': img.select('B8'), 'RE1': img.select('B5'), 'RED': img.select('B4')}).rename('CWSI');
+  var MSI   = img.expression('SWIR1/NIR', {'SWIR1': img.select('B11'), 'NIR': img.select('B8')}).rename('MSI');
+
+  return img.addBands([NDVI, SAVI, OSAVI, EVI, CVI, TGI, NDWI, NDII, WDI, CWSI, MSI]);
+}
+
+// 4.2. Calcular índices y renombrar con sufijo estacional
+function viConSufijo(img, sufijo) {
+  var imgConIndices = vi(img);
+  var nuevosNombres = imgConIndices.bandNames().map(function(n) {
+    return ee.String(n).cat(sufijo);
+  });
+  return imgConIndices.rename(nuevosNombres);
+}
+
+var s2_verano_vi   = viConSufijo(s2_verano,   '_verano');
+var s2_invierno_vi = viConSufijo(s2_invierno, '_invierno');
+
+
+// 4.3. Stack final con todas las bandas de Sentinel
+var sentinel = s2_verano_vi
+  .addBands(s2_invierno_vi)
+  .addBands(s1_invierno.select(['VV', 'VH']).rename(['VV_invierno', 'VH_invierno']))
+  .addBands(s1_verano.select(['VV', 'VH']).rename(['VV_verano', 'VH_verano']))
+  .clip(aoi)
+  .unmask(-9999); 
+
+print('Bandas del stack:', sentinel.bandNames());
+```
+
+# Dataset de entrenamiento
+
+A partir de los puntos seleccionados para crear cada una de las clases que trataremos de clasificar, generamos el conjunto de puntos (`vt`) que conformaran nuestra "verdad terreno", es decir, nuestros datos de entrenamiento. Los puntos seleccionan los píxeles de la colección `sentinel` que formaran los datos de entrenamiento de nuestros modelos.
+
+Para la selección de puntos, nos basamos en la clasificación de usos del suelo de la colección [*Corine Landcover*](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_CORINE_V20_100m) de 2018.
+
+```{{javascript}}
+// 5. Preparar datos de entrenamiento
+// 5.1. Verdad terreno 
+var vt = pinos.merge(encinas).merge(no_arbolado);
+print('Total puntos de verdad terreno:', vt.size());
+
+// 5.2. Extraer píxeles clasificados (verdad terreno)
+var muestra = sentinel.sampleRegions({
+  collection: vt,
+  properties: ['especies'],
+  scale: 10,
+  tileScale: 4,
+  geometries: true
+});
+
+print('Total muestras extraídas:', muestra.size());
+
+// 5.3. Filtrar puntos sin datos
+var muestra_clean = muestra.filter(
+  ee.Filter.neq('NDVI_verano', 0)
+);
+print('Muestras válidas (sin relleno):', muestra_clean.size());
+
+// 5.4. Crear datasets de entrenamiento y validación
+var muestra_rd = muestra_clean.randomColumn('random');
+var training   = muestra_rd.filter(ee.Filter.gte('random', 0.35));
+var validation = muestra_rd.filter(ee.Filter.lt('random', 0.35));
+
+print('Muestras entrenamiento:', training.size());
+print('Muestras validación:', validation.size());
+```
+
+# Entrenamiento
+
+En esta sección tratamos de entrenar los modelos que trataremos de construir. Emplearemos para la construcción de dichos modelos los algoritmos de clasificación *Random Forest* (`ee.Classifier.smileRandomForest`) y *Gradient Tree Boost* (`ee.Classifier.smileGradientTreeBoost`).
+
+```{{javascript}}
+// 6. Entrenamiento 
+// 6.1. Random Forest
+var classifier_rf = ee.Classifier.smileRandomForest({
+  numberOfTrees: 100,
+  seed: 123
+}).train({
+  features: training,
+  classProperty: 'especies',
+  inputProperties: sentinel.bandNames()
+});
+
+print('Random Forest entrenado:', classifier_rf);
+
+// 6.2. Gradient Tree Boost
+var classifier_gtb = ee.Classifier.smileGradientTreeBoost({
+  numberOfTrees: 100,
+  seed: 123
+})
+  .train({
+  features: training,
+  classProperty: 'especies',
+  inputProperties: sentinel.bandNames()
+});
+
+print('Gradient Tree Boost entrenado:', classifier_gtb);
+```
+
+# Clasificación
+
+Realizamos la clasificación, empleando los dos modelos generados.
+
+```{{javascript}}
+// 7. Clasificación
+// 7.1. Random Forest
+var sentinel_rf = sentinel.classify(classifier_rf);
+
+// 7.2. Gradient Tree Boost
+var sentinel_gtb = sentinel.classify(classifier_gtb);
+
+// 7.3. Comprobación visual
+var paleta_clas = {
+  min: 0, max: 2,
+  palette: ['#33a02c', '#b2df8a', '#d4a84b']  
+};
+```
+
+# Validación
+
+Tras haber entrenado los modelos, el siguiente paso fue validarlos. Para ello, emplearemos los datos que reservamos anteriormente para la validación.
+
+Además, para obtener una estimación de la robustez de nuestros modelos, también estimaremos su precisión, por ejemplo, mediante el índice *kappa de Cohen*.
+
+```{{javascript}}
+// 8. Validación
+// 8.1. Random Forest
+// 8.1.1. Matriz de confusión-entrenamiento
+var train_rf_matrix = classifier_rf.confusionMatrix();
+print('Matriz confusión - entrenamiento Random Forest:', train_rf_matrix);
+print('OA entrenamiento Random Forest:', train_rf_matrix.accuracy());
+
+// 8.1.2. Matriz de confusión-validación
+var val_rf_classified = sentinel_rf.sampleRegions({
+  collection: validation,
+  properties: ['especies'],
+  scale: 10,
+  tileScale: 4
+});
+
+var val_rf_matrix = val_rf_classified.errorMatrix('especies', 'classification');
+print('Matriz confusión - validación Random Forest:', val_rf_matrix);
+print('OA validación Random Forest:', val_rf_matrix.accuracy());
+print('Kappa validación Random Forest:', val_rf_matrix.kappa());
+
+// 8.2. Gradient Tree Boost
+// 8.2.1. Matriz de confusión-entrenamiento
+var train_gtb_classified = sentinel.sampleRegions({
+  collection: training,
+  properties: ['especies'],
+  scale: 10,
+  tileScale: 4
+});
+
+var train_gtb_pred = train_gtb_classified.classify(classifier_gtb);
+var train_gtb_matrix = train_gtb_pred.errorMatrix('especies', 'classification');
+print('Matriz confusión - entrenamiento Gradient Tree Boost:', train_gtb_matrix);
+print('OA entrenamiento Gradient Tree Boost:', train_gtb_matrix.accuracy());
+
+// 8.2.2. Matriz de confusión-validación
+var val_gtb_classified = sentinel_gtb.sampleRegions({
+  collection: validation,
+  properties: ['especies'],
+  scale: 10,
+  tileScale: 4
+});
+
+var val_gtb_matrix = val_gtb_classified.errorMatrix('especies', 'classification');
+print('Matriz confusión - validación Gradient Tree Boost:', val_gtb_matrix);
+print('OA validación Gradient Tree Boost:', val_gtb_matrix.accuracy());
+print('Kappa validación Gradient Tree Boost:', val_gtb_matrix.kappa());
+```
+
+# Filtrado
+
+Para tratar de mejorar nuestros modelos, vamos a tratar de reentrenarlos a partir de las 5 variables que posean una mayor importancia relativa.
+
+![Importancia relativa de las variables para el primer modelo generado con Random Forest.](images/importancia_rf.png)
+
+![Importancia relativa de las variables para el primer modelo generado con Gradient Tree Boost.](images/importancia_gtb.png)
+
+```{{javascript}}
+// 9. Filtrado
+// 9.1. Random Forest
+// 9.1.1. Extraer importancia de las variables
+var importancia_rf = ee.Dictionary(classifier_rf.explain().get('importance'));
+print('Importancia de variables Random Forest:', importancia_rf);
+
+// 9.1.2. Visualización
+var importancia_rf_hist = ui.Chart.array.values({
+  array: ee.Array(importancia_rf.values()),
+  axis: 0,
+  xLabels: importancia_rf.keys()
+}).setOptions({
+  title: 'Importancia de Variables — Random Forest',
+  hAxis: {title: 'Banda / Índice', slantedText: true, slantedTextAngle: 45},
+  vAxis: {title: 'Importancia relativa'},
+  legend: {position: 'none'},
+  colors: ['#2166ac'],
+  bar: {groupWidth: '80%'}
+}).setChartType('ColumnChart');
+print(importancia_rf_hist);
+
+// 9.1.3. Extraer las 5 variables con más importancia
+var var_rf = importancia_rf.keys();
+
+var var5_rf = ee.FeatureCollection(
+  var_rf.map(function(nombre) {
+    var valor = ee.Number(importancia_rf.get(nombre));
+    return ee.Feature(null, {variable: nombre, importancia: valor});
+  })
+).sort('importancia', false).limit(5).aggregate_array('variable');
+
+print('Top 5 variables más importantes RF:', var5_rf);
+
+// 9.2. Gradient Tree Boost
+// 9.2.1. Extraer importancia de las variables
+var importancia_gtb = ee.Dictionary(classifier_gtb.explain().get('importance'));
+print('Importancia de variables Gradient Tree Boost:', importancia_gtb);
+
+// 9.2.2. Visualización
+var importancia_gtb_hist = ui.Chart.array.values({
+  array: ee.Array(importancia_gtb.values()),
+  axis: 0,
+  xLabels: importancia_gtb.keys()
+}).setOptions({
+  title: 'Importancia de Variables — Gradient Tree Boost',
+  hAxis: {title: 'Banda / Índice', slantedText: true, slantedTextAngle: 45},
+  vAxis: {title: 'Importancia relativa'},
+  legend: {position: 'none'},
+  colors: ['#2166ac'],
+  bar: {groupWidth: '80%'}
+}).setChartType('ColumnChart');
+print(importancia_gtb_hist);
+
+// 9.2.3. Extraer las 5 variables con más importancia
+var var_gtb = importancia_gtb.keys();
+
+var var5_gtb = ee.FeatureCollection(
+  var_gtb.map(function(nombre) {
+    var valor = ee.Number(importancia_gtb.get(nombre));
+    return ee.Feature(null, {variable: nombre, importancia: valor});
+  })
+).sort('importancia', false).limit(5).aggregate_array('variable');
+
+print('Top 5 variables más importantes GTB:', var5_gtb);
+```
+
+# Reentrenamiento
+
+A partir de las variables seleccionadas, trataremos de volver a entrenar los modelos para tratar de mejorar el rendimiento de los modelos.
+
+En esta ocasión, la clasificación obtenida es:
+
+```{r}
+#| label: clasificaciones
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+# 1.1. Área de Interés
+aoi <- sf::st_read(here::here("data/cordoba/cordoba.shp"), quiet = TRUE)
+
+# 1.1. Random Forest
+rf <- terra::rast(here::here("data/supervisada/clas_rf.tif")) %>% 
+  terra::crop(aoi) %>% 
+  terra::mask(aoi)
+
+# 1.2. Gradient Tree Boost
+gtb <- terra::rast(here::here("data/supervisada/clas_gtb.tif")) %>% 
+  terra::crop(aoi) %>% 
+  terra::mask(aoi)
+
+# 2. Definimos los niveles 
+levels(rf) <- data.frame(
+  ID = 0:2, 
+  Clase = c("Pinos", "Encinas", "No Arbolado")
+)
+
+levels(gtb) <- data.frame(
+  ID = 0:2, 
+  Clase = c("Pinos", "Encinas", "No Arbolado")
+)
+
+# 3. Representación visual
+rf <- raster::raster(rf)
+gtb <- raster::raster(gtb)
+
+mapview::mapview(rf, zcl = "Clase", layer.name = "Clasificación RF", na.color = "transparent", col.regions = c("#029f02ff", "#034203ff", "#684e07ff")) +
+  mapview::mapview(gtb, zcl = "Clase", layer.name = "Clasificación GTB", na.color = "transparent", col.regions = c("#029f02ff", "#034203ff", "#684e07ff"))
+
+# 4. Limpieza
+rm(rf, gtb)
+invisible(gc(full = TRUE))
+terra::tmpFiles(remove = TRUE)
+```
+
+```{{javascript}}
+// 10. Reentranamiento de los modelos
+// 10.1. Random Forest
+var classifier_rf_final = ee.Classifier.smileRandomForest({
+  numberOfTrees: 100,
+  seed: 123
+}).train({
+  features: training,
+  classProperty: 'especies',
+  inputProperties: var5_rf
+});
+
+var sentinel_rf_f = sentinel.classify(classifier_rf_final);
+Map.addLayer(sentinel_rf_f, paleta_clas, 'Clasificación final RF');
+
+var train_rf_matrix_f = classifier_rf_final.confusionMatrix();
+var val_rf_classified_f = sentinel_rf_f.sampleRegions({
+  collection: validation,
+  properties: ['especies'],
+  scale: 10,
+  tileScale: 4
+});
+var val_rf_matrix_f = val_rf_classified_f.errorMatrix('especies', 'classification');
+print('Matriz confusión - entrenamiento final RF:', train_rf_matrix_f);
+print('OA entrenamiento final RF:', train_rf_matrix_f.accuracy());
+print('Matriz confusión - validación final RF:', val_rf_matrix_f);
+print('OA validación final RF:', val_rf_matrix_f.accuracy());
+print('Kappa validación final RF:', val_rf_matrix_f.kappa());
+
+// 10.2. Gradient Tree Boost
+var classifier_gtb_final = ee.Classifier.smileGradientTreeBoost({
+  numberOfTrees: 100,
+  seed: 123
+})
+  .train({
+  features: training,
+  classProperty: 'especies',
+  inputProperties: var5_gtb
+});
+
+var sentinel_gtb_f = sentinel.classify(classifier_gtb_final);
+Map.addLayer(sentinel_gtb_f, paleta_clas, 'Clasificación final GTB');
+
+var train_gtb_matrix_f = classifier_gtb_final.confusionMatrix();
+var val_gtb_classified_f = sentinel_gtb_f.sampleRegions({
+  collection: validation,
+  properties: ['especies'],
+  scale: 10,
+  tileScale: 4
+});
+var val_gtb_matrix_f = val_gtb_classified_f.errorMatrix('especies', 'classification');
+print('Matriz confusión - entrenamiento final GTB:', train_gtb_matrix_f);
+print('OA entrenamiento final GTB:', train_gtb_matrix_f.accuracy());
+print('Matriz confusión - validación final GTB:', val_gtb_matrix_f);
+print('OA validación final GTB:', val_gtb_matrix_f.accuracy());
+print('Kappa validación final GTB:', val_gtb_matrix_f.kappa());
+```
+
+# Comprobación visual
+
+Por último, mostraremos, mediante el empleo de hitogramas, los valores medios de cada una de las bandas empleadas, para cada una de las clases generadas.
+
+```{{javascript}}
+// 11. Comprobación visual
+var etiquetas = ['Pinos', 'Encinas', 'No Arbolado'];
+
+// 11.1. Random Forest
+// Sentinel-1 por clase
+var s1_rf_hist = ui.Chart.image.byClass({
+  image: s1_invierno
+    .select(['VV', 'VH'])
+    .addBands(sentinel_rf_f.rename('classification')),
+  classBand: 'classification',
+  region: vt,
+  reducer: ee.Reducer.mean(),
+  scale: 100,
+  classLabels: etiquetas
+}).setOptions({
+  title: 'Backscatter SAR Sentinel-1 por clase para RF',
+  hAxis: {title: ''},
+  vAxis: {title: 'Decibelios (dB)'}
+}).setChartType('ColumnChart');
+print(s1_rf_hist);
+
+// Variables más importantes por clase
+var var5_rf_hist = ui.Chart.image.byClass({
+  image: sentinel
+    .select(var5_rf)
+    .addBands(sentinel_rf_f.rename('classification')),
+  classBand: 'classification',
+  region: vt,
+  reducer: ee.Reducer.mean(),
+  scale: 100,
+  classLabels: etiquetas
+}).setOptions({
+  title: 'Variables más importantes por clase para RF',
+  hAxis: {title: 'Índice'},
+  vAxis: {title: 'Valor medio'}
+}).setChartType('ColumnChart');
+print(var5_rf_hist);
+
+// 11.2. Gradient Tree Boost
+// Sentinel-1 por clase
+var s1_gtb_hist = ui.Chart.image.byClass({
+  image: s1_invierno
+    .select(['VV', 'VH'])
+    .addBands(sentinel_gtb_f.rename('classification')),
+  classBand: 'classification',
+  region: vt,
+  reducer: ee.Reducer.mean(),
+  scale: 100,
+  classLabels: etiquetas
+}).setOptions({
+  title: 'Backscatter SAR Sentinel-1 por clase para GTB',
+  hAxis: {title: ''},
+  vAxis: {title: 'Decibelios (dB)'}
+}).setChartType('ColumnChart');
+print(s1_gtb_hist);
+
+// Variables más importantes por clase
+var var5_gtb_hist = ui.Chart.image.byClass({
+  image: sentinel
+    .select(var5_gtb)
+    .addBands(sentinel_gtb_f.rename('classification')),
+  classBand: 'classification',
+  region: vt,
+  reducer: ee.Reducer.mean(),
+  scale: 100,
+  classLabels: etiquetas
+}).setOptions({
+  title: 'Variables más importantes por clase para GTB',
+  hAxis: {title: 'Índice'},
+  vAxis: {title: 'Valor medio'}
+}).setChartType('ColumnChart');
+print(var5_gtb_hist);
+```
+
+![Valor medio de cada banda de Sentinel-1, para cada una de las clases generadas con Random Forest.](images/s1_rf.png)
+
+![Valor medio de las bandas seleccionadas, para cada una de las clases generadas con Random Forest.](images/variables_rf.png)
+
+![Valor medio de cada banda de Sentinel-1, para cada una de las clases generadas con Gradient Tree Boost.](images/sf_gtb.png)
+
+![Valor medio de cada banda seleccionada para el reentrenamiento, para cada una de las clases generadas con Gradient Tree Boost.](images/variables_gtb.png)

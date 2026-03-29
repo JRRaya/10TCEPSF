@@ -1,0 +1,343 @@
+---
+title: "Clasificación no supervisada"
+author: "Raya Castillo, José Raúl"
+date: last-modified
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-title: "Índice"
+    number-sections: true
+    embed-resources: true
+    self-contained-math: true
+    code-fold: true
+    code-copy: true
+    code-overflow: wrap
+    theme: cosmo
+knitr:
+  opts_knit:
+    root.dir: ".."
+bibliography: references.bib
+---
+
+Link del script de GEE: https://code.earthengine.google.com/446c8b8b612031a79f449e9c328dce51.
+
+# Área de estudio
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+#| error: false
+#| echo: false
+
+# 1. Limpieza del entorno
+rm(list = ls(all.names = TRUE))
+pacman::p_unload(pacman::p_loaded(), character.only = TRUE)
+gc(full = TRUE)
+
+# 2. Carga de librerías
+pacman::p_load(dplyr, sf, terra, rstac, knitr, kableExtra, mapview)
+```
+
+Nuestro de área de estudio en este caso volverá a ser el mismo incendio, es decir, el más grande (mayor superficie) que se produjo en Andalucía en el año 2025.
+
+```{r}
+#| label: clas-otsu
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+aoi <- sf::st_read(
+  here::here("data/incendios/incendio.shp"),
+  quiet = TRUE
+)
+
+# 2. Representación visual
+mapview::mapview(
+  aoi, 
+  layer.name = "Area of Interest"
+)
+
+# 3. Limpieza
+rm(aoi)
+invisible(gc(full = TRUE))
+terra::tmpFiles(remove = TRUE)
+```
+
+# Procesamiento en GEE
+
+## Carga de datos
+
+Comenzamos nuestro análisis cargando, tanto la capa vectorial correspondiente a nuestro *Área de Estudio*, como el ráster de la variable que emplearemos para la clasificación.
+
+```{{javascript}}
+// 1. Carga de datos
+// 1.1. Area of Interest
+var aoi = ee.FeatureCollection('projects/ee-my-jraul/assets/incendio')
+  .geometry();
+
+// 1.2. dNBR
+var dnbr = ee.Image('projects/ee-my-jraul/assets/dnbr')
+  .rename(['dNBR']);
+  
+// 1.3. Visualización preliminar
+// 1.3.1. Crear paleta de NBR
+var paleta_dnbr = {
+  min: -1.0,
+  max: 1.0,
+  palette: ['FFFFFF', 'CE7E45', 'DF923D', 'F1B555', 'FCD163', '99B718', '74A901', '66A000', '529400', '3E8601', '207401', '056201', '004C00', '023B01', '012E01', '011D01', '011301']
+};
+
+// 1.3.2. Añadir las capas al visor
+Map.addLayer(aoi, {}, 'Área del incendio', false);
+Map.addLayer(dnbr, paleta_dnbr, 'dNBR');
+Map.centerObject(aoi, 13);
+```
+
+## Preparación de los datos
+
+En este apartado creamos un dataset de entrenamiento, aplicando la función `ee.Image.sample()` sobre nuestro ráster de *dNBR* (`dnbr`).
+
+Para el dataset de entrenamiento reservaremos un 10 % del total de píxeles presentes en el ráster original. No tamamos un procentaje mayor para evitar el sobre ajuste de los modelos, y de este modo asegurar la translacionaridad del los resultados.
+
+```{{javascript}}
+// 2. Generar dataset de entrenamiento
+var training = dnbr.sample({
+  region: aoi,
+  scale: 10,
+  factor: 0.05
+});
+
+print('Cantidad de píxeles del dataset de entrenamiento:', training.size());
+
+print('Verificación del dataset de entrenamiento:', training.first());
+```
+
+## Entrenamiento y filtrado
+
+El siguiente paso es entrenar los modelos que necesitemos mediante el dataset de entrenamiento creado en el apartado anterior. En concreto, realizaremos tanto una clasificación binaria como multiclase. En ambos casos, emplearemos los mismos 3 algoritmos de clusterización: *K-Means* [@calinski1974], *Cascade K-Means* y *X-Means* [@pelleg2002].
+
+Para el filtrado de los rásteres tras la clasificación, aplicaremos un filtro que tome la moda, dentro de un kernel de 3 píxeles de radio, como valor para determinar el de cada uno de los píxeles.
+
+```{{javascript}}
+// 3. Entrenamiento de los modelos y filtrado
+// 3.1. Clasificación binaria
+// 3.1.1. K-Means
+var cluster_bi_kmeans = ee.Clusterer.wekaKMeans(2).train(training);
+var clas_bi_kmeans = dnbr.cluster(cluster_bi_kmeans)
+  .reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(3, 'pixels'));
+
+// 3.1.2. Cascade K-Means
+var cluster_bi_ckmeans = ee.Clusterer.wekaCascadeKMeans(2,2).train(training);
+var clas_bi_ckmeans = dnbr.cluster(cluster_bi_kmeans)
+  .reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(3, 'pixels'));
+
+// 3.1.3. X-Means
+var cluster_bi_xmeans = ee.Clusterer.wekaXMeans(2,2).train(training);
+var clas_bi_xmeans = dnbr.cluster(cluster_bi_xmeans)
+  .reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(3, 'pixels'));
+
+// 3.2. Clasificación multiclase (8 clases)
+// 3.2.1. K-Means
+var cluster_mult_kmeans = ee.Clusterer.wekaKMeans(8).train(training);
+var clas_mult_kmeans = dnbr.cluster(cluster_mult_kmeans)
+  .reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(3, 'pixels'));
+
+// 3.2.2. Cascade K-Means
+var cluster_mult_ckmeans = ee.Clusterer.wekaCascadeKMeans(3,8).train(training);
+var clas_mult_ckmeans = dnbr.cluster(cluster_mult_ckmeans)
+  .reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(3, 'pixels'));
+
+// 3.2.3. X-Means
+var cluster_mult_xmeans = ee.Clusterer.wekaXMeans(3,8).train(training);
+var clas_mult_xmeans = dnbr.cluster(cluster_mult_xmeans)
+  .reduceNeighborhood(ee.Reducer.mode(), ee.Kernel.circle(3, 'pixels'));
+
+Map.addLayer(clas_mult_xmeans.randomVisualizer(), {}, 'Clasificación multiclase X-Means, dNBR');
+```
+
+Los rásteres que hemos obtenido son:
+
+```{r}
+#| label: modelos
+#| message: false
+#| warning: false
+#| error: false
+
+# 1. Carga de datos
+aoi <- sf::st_read(here::here("data/incendios/incendio.shp"), quiet = TRUE)
+bi_kmeans <- terra::rast(here::here("data/no_supervisada/bi_kmeans.tif")) %>% terra::crop(aoi) %>% terra::mask(aoi)
+bi_ckmeans <- terra::rast(here::here("data/no_supervisada/bi_ckmeans.tif")) %>% terra::crop(aoi) %>% terra::mask(aoi)
+bi_xmeans <- terra::rast(here::here("data/no_supervisada/bi_xmeans.tif")) %>% terra::crop(aoi) %>% terra::mask(aoi)
+mul_kmeans <- terra::rast(here::here("data/no_supervisada/mul_kmeans.tif")) %>% terra::crop(aoi) %>% terra::mask(aoi)
+mul_ckmeans <- terra::rast(here::here("data/no_supervisada/mul_ckmeans.tif")) %>% terra::crop(aoi) %>% terra::mask(aoi)
+mul_xmeans <- terra::rast(here::here("data/no_supervisada/mul_xmeans.tif")) %>% terra::crop(aoi) %>% terra::mask(aoi)
+
+# 2. Definimos los niveles 
+levels(bi_kmeans) <- data.frame(ID = 0:1, Clase = c("Burned", "Unburned"))
+levels(bi_ckmeans) <- data.frame(ID = 0:1, Clase = c("Burned", "Unburned"))
+levels(bi_xmeans) <- data.frame(ID = 0:1, Clase = c("Unburned", "Burned"))
+levels(mul_kmeans) <- data.frame(ID = c(3, 2, 0, 5, 4, 7, 1, 6), Clase = c("Extremadamente Baja", "Muy Baja", "Baja", "Moderada-Baja", "Media", "Alta", "Muy Alta", "Extremadamente Alta"))
+levels(mul_ckmeans) <- data.frame(ID = c(4, 1, 0, 6, 3, 7, 2, 5), Clase = c("Extremadamente Baja", "Muy Baja", "Baja", "Moderada-Baja", "Media", "Alta", "Muy Alta", "Extremadamente Alta"))
+levels(mul_xmeans) <- data.frame(ID = 0:2, Clase = c("Severidad Baja", "Severidad Media", "Severidad Alta"))
+
+# 3. Representación visual
+bi_kmeans <- raster::raster(bi_kmeans)
+bi_ckmeans <- raster::raster(bi_ckmeans)
+bi_xmeans <- raster::raster(bi_xmeans)
+mul_kmeans <- raster::raster(mul_kmeans)
+mul_ckmeans <- raster::raster(mul_ckmeans)
+mul_xmeans <- raster::raster(mul_xmeans)
+
+mapview::mapview(bi_kmeans, zcol = "Clase", layer.name = "Bi K-MEans", na.color = "transparent", col.regions = c("#41ab5d", "#e31a1c")) +
+  mapview::mapview(bi_ckmeans, zcol = "Clase", layer.name = "Bi Cascade K-Means", na.color = "transparent", col.regions = c("#41ab5d", "#e31a1c")) +
+    mapview::mapview(bi_xmeans, zcol = "Clase", layer.name = "Bi X-Means", na.color = "transparent", col.regions = c("#e31a1c", "#41ab5d")) +
+      mapview::mapview(mul_kmeans, zcol = "Clase", layer.name = "Mul K-Means", na.color = "transparent", col.regions = c("#00441b", "#41ab5d", "#c7e9c0", "#ffffb2", "#fecc5c", "#fd8d3c", "#e31a1c", "#67000d")) + 
+        mapview::mapview(mul_ckmeans, zcol = "Clase", layer.name = "Mul Cascade K-Means", na.color = "transparent", col.regions = c("#00441b", "#41ab5d", "#c7e9c0", "#ffffb2", "#fecc5c", "#fd8d3c", "#e31a1c", "#67000d")) +
+          mapview::mapview(mul_xmeans, zcol = "Clase", layer.name = "Mul X-Means", na.color = "transparent", col.regions = c("#fecc5c", "#fd8d3c", "#e31a1c"))
+
+# 4. Limpieza
+rm(bi_kmeans, bi_ckmeans, bi_xmeans, mul_kmeans, mul_ckmeans, mul_xmeans)
+invisible(gc(full = TRUE))
+terra::tmpFiles(remove = TRUE)
+```
+
+## Histograma
+
+En esta sección tratamos de representar los histogramas que representan la frecuencia de cada clase, para cada uno de los modelos.
+
+```{{javascript}}
+// 4. Histograma
+// 4.1. Creamos función de generación de histograma
+var crear_hist = function(image, region, title) {
+  var chart = ui.Chart.image.histogram({
+    image: image,
+    region: region,
+    scale: 100,
+    maxBuckets: 10 
+  }).setOptions({
+    title: title,
+    hAxis: {
+      title: 'Clases (ID)',
+      titleTextStyle: {italic: false, bold: true},
+      gridlines: {count: 0} 
+    },
+    vAxis: {
+      title: 'Frecuencia (Píxeles)',
+      titleTextStyle: {italic: false, bold: true}
+    },
+    colors: ['#cf4639'], 
+    bar: {groupWidth: '80%'}
+  });
+  return print(chart);
+};
+
+// 4.2. Generar histogramas
+crear_hist(clas_bi_kmeans, aoi, 'Bi K-Means');
+crear_hist(clas_bi_ckmeans, aoi, 'Bi Cascade K-Means');
+crear_hist(clas_bi_xmeans, aoi, 'Bi X-Means');
+crear_hist(clas_mult_kmeans, aoi, 'Mult K-Means');
+crear_hist(clas_mult_ckmeans, aoi, 'Mult Cascade K-Means');
+crear_hist(clas_mult_xmeans, aoi, 'Mult X-Means');
+```
+
+Los histogramas obtenidos son:
+
+![Histograma de clases del ráster de clasificación binaria con K-Means.](images/bi_kmeans.png)
+
+![Histograma de clases del ráster de clasificación binaria con Cascade K-Means.](images/bi_ckmeans.png)
+
+![Histograma de clases del ráster de clasificación binaria con X-Means.](images/bi_xmeans.png)
+
+![Histograma de clases del ráster de clasificación multiclase con K-Means.](images/mul_kmeans.png)
+
+![Histograma de clases del ráster de clasificación multiclase con Cascade K-Means.](images/mul_ckmeans.png)
+
+![Histograma de clases del ráster de clasificación multiclase con X-Means.](images/mul_xmeans.png)
+
+## Estadísticas
+
+En este aparatado obtendremos los estadísticos descriptivos de todos los modelos generados. Los datos obtenidos, pues, para cada modelo, fueron:
+
+```{r}
+#| label: estadisticos-dnbr
+#| echo: false
+#| message: false
+#| warning: false
+
+# 1. Carga de datos
+est <- data.table::fread(here::here("data/no_supervisada/estadisticas_modelos.csv")) %>% 
+  base::as.data.frame() %>% 
+  dplyr::mutate(across(where(is.numeric), \(x) round(x, 3))) %>% 
+  dplyr::relocate(area_ha, .after = last_col())
+
+# 2. Generar la tabla con formato profesional
+est %>%
+  kbl(
+    caption = "Estadísticos dNBR",
+    booktabs = TRUE, 
+    col.names = c("Modelo", "Clase", "Media dNBR", "Área (ha)"),
+    align = "cccc"
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    latex_options = c("striped", "hold_position"),
+    full_width = FALSE
+  ) %>%
+  collapse_rows(columns = 1, valign = "middle")
+```
+
+```{{javascript}}
+// 5. Extraer estadísticas de los grupos
+// 5.1. Crear función de extracción de estadísticos
+var estadisticas = function(imagen) {
+  var areaImagen = ee.Image.pixelArea();
+  var stats = dnbr
+    .addBands(areaImagen)
+    .addBands(imagen)
+    .reduceRegion({
+      reducer: ee.Reducer.mean()
+        .combine({
+          reducer2: ee.Reducer.sum(),
+          sharedInputs: false
+        })
+        .group({
+          groupField: 2, 
+          groupName: 'clase'
+        }),
+      geometry: aoi,
+      scale: 100,
+      maxPixels: 1e9
+    });
+  var resultados = ee.List(stats.get('groups')).map(function(grupo) {
+    var d = ee.Dictionary(grupo);
+    var area = ee.Number(d.get('sum')).divide(10000);
+    return d.set('area_ha', area)
+            .set('media_dNBR', d.get('mean'))
+            .remove(['mean', 'sum']);
+  });
+  return resultados;
+};
+
+// 5.2. Crear lista de modelos
+var modelos = [
+  {img: clas_bi_kmeans, nom: 'Bi K-Means'},
+  {img: clas_bi_ckmeans, nom: 'Bi Cascade K-Means'},
+  {img: clas_bi_xmeans, nom: 'Bi X-Means'},
+  {img: clas_mult_kmeans, nom: 'Mul K-Means'},
+  {img: clas_mult_ckmeans, nom: 'Mul X-Means'},
+  {img: clas_mult_xmeans, nom: 'Mul Cascade K-Means'}
+];
+
+// 5.3. Iterar sobre cada clasificación
+modelos.map(function(item) {
+  var resultado = estadisticas(item.img);
+  print('Medias de dNBR por clúster - ' + item.nom, resultado);
+});
+```
+
+Como puede apreciarse en la tabla, no existen diferencias significativas, al menos para estos datos, entre los modelos *K-Means* y *Cascade K-Means*, tanto en la clasificación binaria binara como en la multiclase. Sin embargo, puede apreciarse también como el algoritmo *X-Menas* es más conservador a la hora de generar nuevas clases, de modo que podría ser más extrapolable el resultado, al evitar el sobreajuste del modelo.
+
+De los modelos multiclase, el algoritmo *X-Means* es el que ha generado la clase considerada como la más grave, que ha clasificado más píxeles (área) como Severidad Alta. A igualdad de clases, el algoritmo *K-Means* a clasificado un mayor número de píxeles como Severidad Extrema, aunnque la media de la clase es menor, por lo que es lógico pensar que esta recogerá un mayor número de datos.
